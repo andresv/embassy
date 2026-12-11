@@ -199,7 +199,7 @@ impl HfperclkDiv {
 
 /// Clock tree configuration for [`init_clocks`].
 ///
-/// [`Config::new`] returns the reset state as a starting point.
+/// [`Config::new`] returns the reset state as a starting point, except for `flash_prefetch`.
 #[non_exhaustive]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -212,19 +212,26 @@ pub struct Config {
     pub lfa: LfaSource,
     /// Peripheral clock selects (`pcnt0`, ...), generated from chip metadata.
     pub mux: mux::ClockMux,
+    /// Flash prefetch (`MSC_READCTRL.PREFETCH`, off at reset).
+    ///
+    /// Above 16 MHz the flash needs wait states, and prefetching the next word hides most of them,
+    /// at a slightly higher current. On an EFM32GG390 at 21 MHz, it takes a past-deadline `Timer`
+    /// from 3 to 2 ticks late.
+    pub flash_prefetch: bool,
 }
 
 impl Config {
     /// Returns the reset state.
     ///
     /// HFRCO at 14 MHz drives HFCLK, HFPERCLK is undivided, and LFRCO feeds LFACLK. Every `mux`
-    /// field is `None`, so `init` writes no peripheral clock select.
+    /// field is `None`, so `init` writes no peripheral clock select. Flash prefetch is on.
     pub const fn new() -> Self {
         Self {
             hfclk: HfclkSource::Hfrco(HfrcoBand::Freq14M),
             hfperclk_div: HfperclkDiv::Div1,
             lfa: LfaSource::Lfrco,
             mux: mux::ClockMux::new(),
+            flash_prefetch: true,
         }
     }
 }
@@ -244,10 +251,10 @@ const MAX_FREQ_HFLE: u32 = 32_000_000;
 /// Highest HFCLK for EFM32GG.
 const MAX_FREQ: u32 = 48_000_000;
 
-/// Sets the flash wait states for `hfcoreclk`.
+/// Sets the flash wait states for `hfcoreclk`, and the prefetch.
 ///
 /// Keeps the SCBTP (suppressed conditional branch target prefetch) setting. Needs an unlocked MSC.
-fn set_flash_wait_states(hfcoreclk: u32) {
+fn set_flash_wait_states(hfcoreclk: u32, prefetch: bool) {
     use msc_vals::Mode;
     MSC.readctrl().modify(|w| {
         let scbtp = matches!(w.mode(), Mode::Ws0scbtp | Mode::Ws1scbtp | Mode::Ws2scbtp);
@@ -260,6 +267,7 @@ fn set_flash_wait_states(hfcoreclk: u32) {
             (_, true) => Mode::Ws2scbtp,
         };
         w.set_mode(mode);
+        w.set_prefetch(prefetch);
     });
 }
 
@@ -362,7 +370,7 @@ pub(crate) fn init_clocks(_cs: CriticalSection, config: Config) {
 
     // A bootloader can leave HFXO at 48 MHz as HFCLK. These settings are safe for any HFCLK up to
     // 48 MHz, so lower them only after the last switch.
-    set_flash_wait_states(MAX_FREQ);
+    set_flash_wait_states(MAX_FREQ, MSC.readctrl().read().prefetch());
     set_hfle(MAX_FREQ);
 
     // HFRCO is at most 28 MHz, so HFCLK and HFCORECLK need no divider.
@@ -403,7 +411,7 @@ pub(crate) fn init_clocks(_cs: CriticalSection, config: Config) {
         w.set_hfperclken(true);
     });
 
-    set_flash_wait_states(hfcoreclk.0);
+    set_flash_wait_states(hfcoreclk.0, config.flash_prefetch);
     set_hfle(hfcoreclk.0);
     // Any value other than the unlock key locks the MSC.
     MSC.lock().write(|w| w.set_lockkey(msc_vals::LockLockkey::Locked));
